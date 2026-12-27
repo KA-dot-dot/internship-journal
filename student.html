@@ -3314,11 +3314,12 @@ function getWriteProgressState() {
 
   // 逐筆檢查工作摘要：fieldStatus 紀錄「所有筆是否都通過該欄位」（供精簡提示的紅/綠字使用）；
   // entryIssues 紀錄「哪一則缺什麼」（供動態提示定位到具體那一則使用）
-  const fieldStatus = { type: true, address: true, distance: true, content: true };
+  const fieldStatus = { date: true, type: true, address: true, distance: true, content: true };
   const entryIssues = [];
   entries.forEach(div => {
     const id = div.id;
     const e = {
+      date: document.getElementById(`${id}-date`)?.value || '',
       type: document.getElementById(`${id}-type`)?.value || '',
       other: document.getElementById(`${id}-other-input`)?.value.trim() || '',
       content: document.getElementById(`${id}-content`)?.value.trim() || '',
