@@ -1,14 +1,6 @@
-<link rel="manifest" href="manifest.json">
-  <meta name="theme-color" content="#2563eb">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="實習月記">
-  <link rel="apple-touch-icon" href="icons/icon-192.png">
-  <script>
-    if ('serviceWorker' in navigator) {
-      window.addEventListener('load', function () {
-        navigator.serviceWorker.register('./sw.js').catch(function () {});
-      });
-    }
-  </script>
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>實習月記</title>
+<script>location.replace('student.html' + location.search + location.hash);</script>
+<noscript><meta http-equiv="refresh" content="0;url=student.html"></noscript>
+<a href="student.html">前往學生端</a>

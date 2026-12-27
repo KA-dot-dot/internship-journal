@@ -1364,7 +1364,7 @@ tr:last-child td { border-bottom: none; }
               <button class="btn btn-secondary btn-sm" onclick="queryJournals(true)" title="跳過快取，直接從伺服器重新拉取">🔄 強制更新</button>
             </div>
             <div id="t-journals-search-row" style="display:flex;flex:1 1 150px;min-width:0;gap:10px;align-items:center">
-              <input type="text" id="t-journals-search" placeholder="搜尋座號／姓名／公司" style="flex:1;min-width:0;box-sizing:border-box" oninput="loadTeacherJournals()">
+              <input type="text" id="t-journals-search" placeholder="搜尋座號／姓名／公司" style="flex:1;min-width:0;box-sizing:border-box" oninput="searchTeacherJournals()">
               <button class="btn btn-sm t-journals-review-btn" style="white-space:nowrap;flex-shrink:0;background:rgba(34,197,94,0.15);color:var(--accent-green);border:1px solid rgba(34,197,94,0.3)" onclick="openBatchReviewModal()">✅ 批次已審閱</button>
             </div>
           </div>
@@ -1634,6 +1634,7 @@ tr:last-child td { border-bottom: none; }
     </div>
     <div class="modal-body">
       <div id="comment-modal-info" style="background:var(--bg3);padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:13px;color:var(--text2);line-height:1.8"></div>
+      <div id="comment-modal-reflection" style="display:none;background:var(--bg3);padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:13px;line-height:1.7;max-height:160px;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere"></div>
       <div id="comment-modal-student-reply" style="display:none;background:rgba(239,68,68,0.07);border:1px solid rgba(239,68,68,0.25);padding:10px 14px;border-radius:8px;margin-bottom:14px"></div>
       <div class="form-group">
         <label>老師評語</label>
@@ -2945,7 +2946,14 @@ function resolveMinEntries(deadlineDoc) {
 }
 
 // ---- 老師主頁 ----
+function dashboardBlocked() {
+  if (window._dashboardReady !== false) return false;
+  toast('主頁資料尚未載入成功，名單無法使用，請重新整理', 'error');
+  return true;
+}
+
 async function loadTeacherDashboard() {
+  window._dashboardReady = false;
   showLoading();
   try {
   const { semester: sem, month: thisMonth } = getCurrentSemMonth();
@@ -3182,6 +3190,7 @@ async function loadTeacherDashboard() {
     const p = document.getElementById(`stat-list-panel-${k}`);
     if (p) p.style.display = 'none';
   });
+  window._dashboardReady = true;
   try {
     await withTimeout(loadDeadlineInfo('t-deadline-info', sem, thisMonth), 5000, '截止日資訊載入逾時');
   } catch(e) {
@@ -3196,6 +3205,7 @@ async function loadTeacherDashboard() {
       const el = document.getElementById(id); if (el) el.textContent = '-';
     });
     document.getElementById('stat-rate').textContent = '-';
+    document.querySelectorAll('[id^="stat-list-panel-"]').forEach(p => { p.style.display = 'none'; });
   } finally {
     hideLoading();
   }
@@ -3211,6 +3221,7 @@ async function loadTeacherDashboard() {
 // 手動複製的落差來源。改成同步函式後，跟本來就沒有這個問題的 copyOverdueList()（讀取
 // window._overdueGroups 預先快取的 closeDate，同樣全程同步）行為一致。
 function copyMissingList() {
+  if (dashboardBlocked()) return;
   const list = (window._statLists || {}).missing || [];
   if (list.length === 0) {
     toast('本月所有學生皆已繳交，無需提醒', 'info');
@@ -3256,6 +3267,7 @@ function copyMissingList() {
 // 「本月未繳」那樣只剩一個籠統的deadline、混淆到底是哪個月過期。跟 copyMissingList()
 // 一致，複製版本只留座號＋篇數註記，不附姓名（手機排版考量，畫面上的名單仍完整顯示姓名）。
 function copyOverdueList() {
+  if (dashboardBlocked()) return;
   const allGroups = window._overdueGroups || [];
   if (allGroups.length === 0) {
     toast('目前沒有已逾期未達標的月份，無需提醒', 'info');
@@ -3395,6 +3407,7 @@ function renderProgressPillHtml(sno, name, entriesCount, required, missCount, on
 }
 
 function toggleStatList(key) {
+  if (dashboardBlocked()) return;
   const cfg = {
     missing:        { color:'var(--accent-red)',    empty:'✅ 本月所有學生皆已繳交！' },
     submitted:      { color:'var(--accent-green)',  empty:'本月尚無學生繳交月記。' },
@@ -3475,6 +3488,7 @@ function goFromStudentReply(idx) {
 }
 
 function toggleCrossMonthPanel() {
+  if (dashboardBlocked()) return;
   const panel = document.getElementById('stat-list-panel-cross-month');
   const namesEl = document.getElementById('stat-list-names-cross-month');
   if (!panel) return;
@@ -3511,6 +3525,7 @@ function toggleCrossMonthPanel() {
 // 2026-08-04 新增：已逾期未達標名單——依月份分組呈現（跟 toggleCrossMonthPanel() 同款
 // 排版），每個月份標題旁附上那個月正確的截止日，不受目前是本學期哪個月影響。
 function toggleOverduePanel() {
+  if (dashboardBlocked()) return;
   const panel = document.getElementById('stat-list-panel-overdue');
   const namesEl = document.getElementById('stat-list-names-overdue');
   if (!panel) return;
@@ -6009,6 +6024,21 @@ function filterAndSortJournals(journals, startStr, endStr, search, sortMode) {
   return sortJournalsBy(result, sortMode || document.getElementById('t-journals-sort')?.value || 'month-desc');
 }
 
+function teacherSearchText() {
+  return (document.getElementById('t-journals-search')?.value || '').toLowerCase();
+}
+
+// 搜尋只過濾已載入的資料，不重新讀取 Firestore
+let _teacherSearchTimer = null;
+function searchTeacherJournals() {
+  clearTimeout(_teacherSearchTimer);
+  _teacherSearchTimer = setTimeout(() => {
+    if (!window._allTeacherJournals) return loadTeacherJournals();
+    const val = id => (document.getElementById(id)?.value || '').replace(/-/g,'');
+    renderJournalListUI(filterAndSortJournals(window._allTeacherJournals, val('t-journals-date-start'), val('t-journals-date-end'), teacherSearchText()));
+  }, 250);
+}
+
 async function loadTeacherJournals(forceRefresh) {
   const startVal = document.getElementById('t-journals-date-start')?.value || '';
   const endVal   = document.getElementById('t-journals-date-end')?.value   || '';
@@ -6020,13 +6050,15 @@ async function loadTeacherJournals(forceRefresh) {
   if (!forceRefresh) {
     const cached = loadJournalsFromCache();
     if (cached) {
+      window._allTeacherJournals = cached.data;
       const cachedFiltered = filterAndSortJournals(cached.data, startStr, endStr, search);
       renderJournalListUI(cachedFiltered);
       setCacheIndicator('loading', null);
       // 背景靜默更新
       fetchJournalsFromServer().then(fresh => {
         saveJournalsToCache(fresh);
-        const freshFiltered = filterAndSortJournals(fresh, startStr, endStr, search);
+        window._allTeacherJournals = fresh;
+        const freshFiltered = filterAndSortJournals(fresh, startStr, endStr, teacherSearchText());
         renderJournalListUI(freshFiltered);
         setCacheIndicator('fresh', Date.now(), freshFiltered.length);
       }).catch(e => {
@@ -6043,7 +6075,8 @@ async function loadTeacherJournals(forceRefresh) {
   try {
     const journals = await fetchJournalsFromServer();
     saveJournalsToCache(journals);
-    const filtered = filterAndSortJournals(journals, startStr, endStr, search);
+    window._allTeacherJournals = journals;
+    const filtered = filterAndSortJournals(journals, startStr, endStr, teacherSearchText());
     renderJournalListUI(filtered);
     setCacheIndicator('fresh', Date.now(), filtered.length);
   } catch(e) {
@@ -6522,7 +6555,7 @@ function renderJournalListUI(journals) {
   document.getElementById('t-batch-float').style.display = 'none';
   document.getElementById('t-journals-list').innerHTML = journals.length
     ? journals.map(j => renderJournalCard(j, true)).join('')
-    : '<div class="empty-state"><div class="icon">📭</div><p>請選擇日期後按查詢，或無此期間月記</p></div>';
+    : `<div class="empty-state"><div class="icon">📭</div><p>${teacherSearchText() ? '找不到符合「' + escapeHtml(teacherSearchText()) + '」的月記' : '此日期區間沒有月記'}</p></div>`;
   updateTeacherBatchBar();
 }
 // ======================================================
@@ -6595,8 +6628,8 @@ function renderJournalCard(j, isTeacher) {
     : (isReviewed ? `<span class="badge-reviewed">✅ 已審閱</span>` : '');
   const commentBtn = isTeacher ? (
     hasComment
-      ? `<button class="btn-circ gray-circ" title="編輯評語" onclick="openCommentModal(${jsArg(j.seatNo)},${jsArg(j.semester)},${safeMonth})"><svg viewBox="0 0 24 24" fill="none"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
-      : `<button class="btn-circ blue-circ" title="撰寫評語" onclick="openCommentModal(${jsArg(j.seatNo)},${jsArg(j.semester)},${safeMonth})"><svg viewBox="0 0 24 24" fill="none"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
+      ? `<button class="btn-circ gray-circ" title="編輯評語" style="width:auto;border-radius:18px;padding:0 12px;gap:6px;margin-right:16px" onclick="openCommentModal(${jsArg(j.seatNo)},${jsArg(j.semester)},${safeMonth})"><svg viewBox="0 0 24 24" fill="none"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" stroke-linecap="round" stroke-linejoin="round"/></svg><span style="font-size:12px;font-weight:700">編輯評語</span></button>`
+      : `<button class="btn-circ blue-circ" title="撰寫評語" style="width:auto;border-radius:18px;padding:0 12px;gap:6px;margin-right:16px" onclick="openCommentModal(${jsArg(j.seatNo)},${jsArg(j.semester)},${safeMonth})"><svg viewBox="0 0 24 24" fill="none"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" stroke-linecap="round" stroke-linejoin="round"/></svg><span style="font-size:12px;font-weight:700">撰寫評語</span></button>`
   ) : '';
   const deleteBtn = `<button class="btn-circ red-circ" title="刪除月記" onclick="confirmDeleteJournal(${jsArg(j.seatNo)},${jsArg(j.semester)},${safeMonth},${jsArg(j.studentName||'')},${isTeacher})"><svg viewBox="0 0 24 24" fill="none"><polyline points="3 6 5 6 21 6" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 11v6M14 11v6" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
   const cbHtml = isTeacher ? `<div class="t-journal-cb-wrap"><input type="checkbox" class="t-journal-select-cb" data-seat="${escapeHtml(j.seatNo)}" data-sem="${escapeHtml(j.semester)}" data-month="${safeMonth}" data-uid="${escapeHtml(j.ownerUid||'')}" data-name="${escapeHtml(j.studentName||'')}" onchange="updateTeacherBatchBar()"></div>` : '';
@@ -7071,6 +7104,7 @@ function openCommentModal(seatNo, semester, month, knownOwnerUid) {
 }
 
 function _openCommentModalWithUid(seatNo, semester, month, ownerUid, semLabel, requestToken) {
+  document.getElementById('comment-modal-reflection').style.display = 'none';
   const { doc, getDoc } = firebase_funcs;
   getDoc(doc(db, 'users', ownerUid, 'journals', teacherJournalKey(seatNo, semester, month))).then(snap => {
     if (_currentCommentJournal?.requestToken !== requestToken) return; // 已被更新的請求取代，放棄
@@ -7085,6 +7119,9 @@ function _openCommentModalWithUid(seatNo, semester, month, ownerUid, semLabel, r
     document.getElementById('comment-modal-info').innerHTML =
       `👤 學生：<strong>${escapeHtml(seatNo)} ${escapeHtml(data.studentName || seatNo)}</strong><br>📅 學期：<strong>${escapeHtml(semLabel)}</strong><br>📆 月份：<strong>${escapeHtml(month)} 月</strong>`;
     document.getElementById('comment-modal-textarea').value = data.teacherComment || '';
+    const refBlock = document.getElementById('comment-modal-reflection');
+    refBlock.textContent = '本月心得\n' + (data.reflection || '（無）');
+    refBlock.style.display = 'block';
     // 顯示學生回覆
     const replyBlock = document.getElementById('comment-modal-student-reply');
     if (replyBlock) {
