@@ -2964,9 +2964,9 @@ async function loadTeacherDashboard() {
   // 2026-07-16 起：deadlines 跟 students/journals 一起平行讀取（互不依賴，Promise.all 節省一次
   // 往返時間），供下方判斷每月「最少應繳篇數」使用（見 resolveMinEntries()）。
   const [stuSnap, jSnap, deadlinesSnap] = await Promise.all([
-    withTimeout(getDocs(collection(db, 'students')), 5000, '主頁資料載入逾時'),
-    withTimeout(getDocs(collectionGroup(db, 'journals')), 5000, '主頁資料載入逾時'),
-    withTimeout(getDocs(collection(db, 'deadlines')), 5000, '主頁資料載入逾時')
+    withTimeout(getDocs(collection(db, 'students')), 20000, '主頁資料載入逾時'),
+    withTimeout(getDocs(collectionGroup(db, 'journals')), 20000, '主頁資料載入逾時'),
+    withTimeout(getDocs(collection(db, 'deadlines')), 20000, '主頁資料載入逾時')
   ]);
   // 只取目前學期的新格式 {semester}_{seatNo}
   const semPrefix = sem + '_';

@@ -1,7 +1,16 @@
 /**
  * tests/teacher.test.js
- * 老師端自動化測試 v47
+ * 老師端自動化測試 v48
  * 對應 AI_CONTEXT.md 安全性清單（截至 2026-07-02，本次測試補強對應 2026-07-06 推播子系統）
+ *
+ * v48 修正（2026-12-27）：主頁三個讀取限時 5 秒改 20 秒（teacher.html），並配合主頁防呆
+ * dashboardBlocked()：
+ *   T-SEC-40  呼叫 copyMissingList() 前暫時設 window._dashboardReady=true、結束後還原，
+ *             不依賴真實主頁是否載入成功。
+ *   T-SEC-08  原本固定等 8 秒，短於新的 20 秒限時；改為等自己這次 loadTeacherDashboard()
+ *             結束（最多 30 秒）再檢查遮罩。
+ *   T-SEC-88  新增：_dashboardReady=false 時兩個複製名單函式不寫入剪貼簿，true 時會寫入。
+ * 具名呼叫點：103→104；執行時項數：110→111。
  *
  * v47 修正（2026-11-17）：「統計總覽→薪資統計」的「薪資缺漏」納入「該月完全沒繳月記」的學生
  * （teacher.html 同步修改，見下方說明），並補上這次修改的專屬回歸測試。
@@ -1327,12 +1336,14 @@ async function runTeacherTests(page, log) {
 
     // 攔截 Firestore，再觸發一次 loadTeacherDashboard
     await page.route('**/firestore.googleapis.com/**', route => route.abort());
-    await page.evaluate(() => {
-      if (typeof loadTeacherDashboard === 'function') loadTeacherDashboard();
+    // 等這次呼叫本身結束（finally 已執行）。主頁讀取限時為 20 秒，最多等 30 秒
+    const finished = await page.evaluate(() => {
+      if (typeof loadTeacherDashboard !== 'function') return true;
+      return Promise.race([
+        loadTeacherDashboard().then(() => true),
+        new Promise(resolve => setTimeout(() => resolve(false), 30000)),
+      ]);
     });
-
-    // 等 finally 執行（最多 8 秒）
-    await page.waitForTimeout(8000);
 
     // 用 classList 判斷（.hidden { display:none !important }）
     const loadingStuck = await page.evaluate(() => {
@@ -1343,6 +1354,7 @@ async function runTeacherTests(page, log) {
 
     await page.unroute('**/firestore.googleapis.com/**');
 
+    if (!finished) throw new Error('loadTeacherDashboard() 超過 30 秒仍未結束');
     if (loadingStuck) throw new Error('Firestore 失敗後 loading 遮罩殘留，finally 區塊未執行 hideLoading()');
   });
 
@@ -2760,9 +2772,13 @@ async function runTeacherTests(page, log) {
       window._statLists = window._statLists || {};
       window._statLists.missing = window._missingWithCount.map(s => s.label);
 
+      // 2026-12-27：主頁沒載入成功時 copyMissingList() 會被 dashboardBlocked() 擋下
+      const prevReady = window._dashboardReady;
+      window._dashboardReady = true;
       try {
         await copyMissingList();
       } finally {
+        window._dashboardReady = prevReady;
         navigator.clipboard.writeText = originalWriteText;
       }
       return { isSync, captured };
@@ -5496,6 +5512,52 @@ async function runTeacherTests(page, log) {
     const companies = result.companies || [];
     if (!companies.includes('C公司') || !companies.includes('未填寫'))
       throw new Error(`公司篩選清單應納入只有「未繳月記學生」才有的公司（C公司、名冊公司空白的「未填寫」），否則這些學生會被公司篩選整筆濾掉，實際 ${JSON.stringify(companies)}`);
+  });
+
+  await test('T-SEC-88 主頁未載入成功（_dashboardReady=false）時，未繳／逾期名單不會複製', async () => {
+    const result = await page.evaluate(() => {
+      const orig = {
+        ready: window._dashboardReady,
+        statLists: window._statLists,
+        missing: window._missingWithCount,
+        overdue: window._overdueGroups,
+        writeText: navigator.clipboard.writeText.bind(navigator.clipboard),
+        scope: document.getElementById('overdue-copy-scope')?.value,
+      };
+      const scopeSel = document.getElementById('overdue-copy-scope');
+      let calls = 0;
+      // 整段同步執行，背景的主頁載入無法插入覆寫合成資料
+      const run = (ready, fn) => {
+        calls = 0;
+        window._dashboardReady = ready;
+        fn();
+        return calls;
+      };
+      try {
+        navigator.clipboard.writeText = () => { calls++; return Promise.resolve(); };
+        window._statLists = { missing: ['00 測試學生甲'] };
+        window._missingWithCount = [{ label: '00 測試學生甲', labelNoName: '00', sno: '00', name: '測試學生甲', missCount: 1 }];
+        window._overdueGroups = [{ month: 9, closeDate: '2020-09-30', required: 1, students: [{ sno: '00', annotation: '' }] }];
+        if (scopeSel) scopeSel.value = 'all';
+        return {
+          missingBlocked: run(false, copyMissingList),
+          overdueBlocked: run(false, copyOverdueList),
+          missingReady: run(true, copyMissingList),
+          overdueReady: run(true, copyOverdueList),
+        };
+      } finally {
+        window._dashboardReady = orig.ready;
+        window._statLists = orig.statLists;
+        window._missingWithCount = orig.missing;
+        window._overdueGroups = orig.overdue;
+        navigator.clipboard.writeText = orig.writeText;
+        if (scopeSel) scopeSel.value = orig.scope;
+      }
+    });
+    if (result.missingBlocked !== 0 || result.overdueBlocked !== 0)
+      throw new Error(`主頁未載入成功時不應寫入剪貼簿，實際 ${JSON.stringify(result)}`);
+    if (result.missingReady !== 1 || result.overdueReady !== 1)
+      throw new Error(`主頁載入成功時應各寫入 1 次，實際 ${JSON.stringify(result)}`);
   });
 
   return results;
