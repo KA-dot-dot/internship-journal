@@ -2952,6 +2952,61 @@ function dashboardBlocked() {
   return true;
 }
 
+// 2026-12-29 新增：主頁只下載名單與統計需要的月記欄位，不下載薪資單照片（原本約占下載量 99%）。
+// 網頁版 Firestore SDK 不能指定欄位，改用 REST runQuery 的 select；帶登入者的 ID token，
+// 一樣受 rule.txt 管制。⚠️ 主頁若要用到新的月記欄位，必須加進這份清單，否則讀到的是 undefined。
+const DASHBOARD_JOURNAL_FIELDS = ['seatNo', 'semester', 'month', 'entries', 'teacherReviewed', 'teacherComment', 'studentReplyUnread', 'studentName', 'ownerUid'];
+
+// REST 回傳的值帶型別外殼（例如 {integerValue:"9"}），轉回一般 JS 值
+function restValueToJs(v) {
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('arrayValue' in v) return (v.arrayValue.values || []).map(restValueToJs);
+  if ('mapValue' in v) return restFieldsToJs(v.mapValue.fields);
+  return null; // nullValue；其他型別主頁用不到
+}
+function restFieldsToJs(fields) {
+  return Object.fromEntries(Object.entries(fields || {}).map(([k, v]) => [k, restValueToJs(v)]));
+}
+
+// 回傳形狀比照 SDK 的 snapshot（docs[].ref.path／docs[].data()），讓 userJournalData() 照常使用
+async function fetchDashboardJournalsViaRest(signal) {
+  const { auth } = window._auth;
+  const token = await auth.currentUser.getIdToken();
+  const url = `https://firestore.googleapis.com/v1/projects/${auth.app.options.projectId}/databases/(default)/documents:runQuery`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ structuredQuery: {
+      from: [{ collectionId: 'journals', allDescendants: true }],
+      select: { fields: DASHBOARD_JOURNAL_FIELDS.map(fieldPath => ({ fieldPath })) }
+    } })
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const rows = await res.json();
+  if (!Array.isArray(rows) || rows.some(r => r.error)) throw new Error('回傳格式異常');
+  return { docs: rows.filter(r => r.document).map(r => {
+    const data = restFieldsToJs(r.document.fields);
+    return { ref: { path: r.document.name.split('/documents/')[1] }, data: () => data };
+  }) };
+}
+
+// 快速讀取失敗時退回原本的 SDK 讀法（含薪資單、比較慢，但主頁仍可使用）
+async function loadDashboardJournals() {
+  const { collectionGroup, getDocs } = firebase_funcs;
+  const controller = new AbortController();
+  try {
+    return await withTimeout(fetchDashboardJournalsViaRest(controller.signal), 15000, '快速讀取逾時');
+  } catch (e) {
+    controller.abort();
+    console.warn('主頁快速讀取失敗，改用一般讀取', e);
+    return await withTimeout(getDocs(collectionGroup(db, 'journals')), 20000, '主頁資料載入逾時');
+  }
+}
+
 async function loadTeacherDashboard() {
   window._dashboardReady = false;
   showLoading();
@@ -2965,7 +3020,7 @@ async function loadTeacherDashboard() {
   // 往返時間），供下方判斷每月「最少應繳篇數」使用（見 resolveMinEntries()）。
   const [stuSnap, jSnap, deadlinesSnap] = await Promise.all([
     withTimeout(getDocs(collection(db, 'students')), 20000, '主頁資料載入逾時'),
-    withTimeout(getDocs(collectionGroup(db, 'journals')), 20000, '主頁資料載入逾時'),
+    loadDashboardJournals(),
     withTimeout(getDocs(collection(db, 'deadlines')), 20000, '主頁資料載入逾時')
   ]);
   // 只取目前學期的新格式 {semester}_{seatNo}
