@@ -1,7 +1,19 @@
 /**
  * tests/teacher.test.js
- * 老師端自動化測試 v48
+ * 老師端自動化測試 v50
  * 對應 AI_CONTEXT.md 安全性清單（截至 2026-07-02，本次測試補強對應 2026-07-06 推播子系統）
+ *
+ * v50（2026-12-30）：新增 T-SEC-93，確認薪資統計查詢後正確標記「薪資單未檢查」。
+ *
+ * v49 修正（2026-12-29）：主頁與統計總覽改用 REST 精簡讀取（不下載薪資單照片），「薪資單尚未
+ * 上傳」名單改為按「檢查薪資單」按鈕才下載（teacher.html 同步修改）。
+ *   T-SEC-86／87  匯出與薪資統計改經 loadStatsJournals() 讀月記，測試改為一併覆寫它，假資料才餵得進去。
+ *   T-SEC-89  新增：精簡讀取在正式資料庫實際成功（唯讀）。快速讀取壞掉時系統會自動退回舊讀法，
+ *             其他測試照樣全過，只有這條會抓到。
+ *   T-SEC-90  新增：主頁與統計函式讀取的月記欄位都在精簡欄位清單內。
+ *   T-SEC-91  新增：薪資單按鈕——未檢查時不列名單、複製不含薪資單；按下後只列沒附照片者。
+ *   T-SEC-92  新增：loadStatsJournals() 同時呼叫共用一次讀取；失敗時退回一般讀取。
+ * 具名呼叫點：104→108；執行時項數：111→115。
  *
  * v48 修正（2026-12-27）：主頁三個讀取限時 5 秒改 20 秒（teacher.html），並配合主頁防呆
  * dashboardBlocked()：
@@ -5371,6 +5383,7 @@ async function runTeacherTests(page, log) {
         collection: firebase_funcs.collection,
         collectionGroup: firebase_funcs.collectionGroup,
         getDocs: firebase_funcs.getDocs,
+        loadStatsJournals: window.loadStatsJournals,
         getStatsDateRange: window.getStatsDateRange,
         loadRosterStudentsForSemesters: window.loadRosterStudentsForSemesters,
         appendSheet: XLSX.utils.book_append_sheet,
@@ -5392,6 +5405,7 @@ async function runTeacherTests(page, log) {
           if (q && q.__n === 'deadlines') return { docs: [mkDeadline(9, '2020-09-30'), mkDeadline(10, '2020-10-31'), mkDeadline(11, '2099-11-30'), mkDeadline(12, null)] };
           return { docs: [] };
         };
+        window.loadStatsJournals = () => firebase_funcs.getDocs(firebase_funcs.collectionGroup(db, 'journals'));
         window.getStatsDateRange = () => ({ start: '20200901', end: '20201130' });
         window.loadRosterStudentsForSemesters = async () => [
           { semester: '109-1', seatNo: '96', name: '甲', company: 'A公司' },
@@ -5408,6 +5422,7 @@ async function runTeacherTests(page, log) {
         firebase_funcs.collection = orig.collection;
         firebase_funcs.collectionGroup = orig.collectionGroup;
         firebase_funcs.getDocs = orig.getDocs;
+        window.loadStatsJournals = orig.loadStatsJournals;
         window.getStatsDateRange = orig.getStatsDateRange;
         window.loadRosterStudentsForSemesters = orig.loadRosterStudentsForSemesters;
         XLSX.utils.book_append_sheet = orig.appendSheet;
@@ -5446,6 +5461,7 @@ async function runTeacherTests(page, log) {
         collection: firebase_funcs.collection,
         collectionGroup: firebase_funcs.collectionGroup,
         getDocs: firebase_funcs.getDocs,
+        loadStatsJournals: window.loadStatsJournals,
         getStatsDateRange: window.getStatsDateRange,
         populateCompanyFilter: window.populateCompanyFilter,
         renderSalaryStatsFromCache: window.renderSalaryStatsFromCache,
@@ -5473,6 +5489,7 @@ async function runTeacherTests(page, log) {
           if (q && q.__n === 'deadlines') return { docs: [mkDeadline(9, '2020-09-30'), mkDeadline(10, '2020-10-31'), mkDeadline(11, '2099-11-30'), mkDeadline(12, null)] };
           return { docs: [] };
         };
+        window.loadStatsJournals = () => firebase_funcs.getDocs(firebase_funcs.collectionGroup(db, 'journals'));
         window.getStatsDateRange = () => range;
         window.populateCompanyFilter = (list) => { capturedCompanies = list; };
         window.renderSalaryStatsFromCache = (c) => { capturedCache = c; };
@@ -5491,6 +5508,7 @@ async function runTeacherTests(page, log) {
         firebase_funcs.collection = orig.collection;
         firebase_funcs.collectionGroup = orig.collectionGroup;
         firebase_funcs.getDocs = orig.getDocs;
+        window.loadStatsJournals = orig.loadStatsJournals;
         window.getStatsDateRange = orig.getStatsDateRange;
         window.populateCompanyFilter = orig.populateCompanyFilter;
         window.renderSalaryStatsFromCache = orig.renderSalaryStatsFromCache;
@@ -5558,6 +5576,155 @@ async function runTeacherTests(page, log) {
       throw new Error(`主頁未載入成功時不應寫入剪貼簿，實際 ${JSON.stringify(result)}`);
     if (result.missingReady !== 1 || result.overdueReady !== 1)
       throw new Error(`主頁載入成功時應各寫入 1 次，實際 ${JSON.stringify(result)}`);
+  });
+
+  // 以下 4 條的函式不存在時一律失敗而非 skip（避免「尚未部署」或「被誤刪」看起來像通過）
+  const MISSING = '找不到這次修改新增的函式或常數（teacher.html 可能尚未 push／部署）';
+
+  await test('T-SEC-89 精簡讀取在正式資料庫實際成功（主頁與統計欄位），且回傳不含薪資單欄位', async () => {
+    const result = await page.evaluate(async () => {
+      if (typeof fetchJournalsViaRest !== 'function' || typeof STATS_JOURNAL_FIELDS === 'undefined') return { missing: true };
+      // 唯讀：直接呼叫快速讀取本身（不經會自動退回的外層），失敗就讓測試看得到
+      const run = async (fields) => {
+        const rows = userJournalData(await fetchJournalsViaRest(undefined, fields));
+        return {
+          count: rows.length,
+          hasPhoto: rows.some(r => 'salaryPhotos' in r || 'salaryPhoto' in r),
+          badMonth: rows.filter(r => typeof r.month !== 'number').length,
+        };
+      };
+      return { dash: await run(DASHBOARD_JOURNAL_FIELDS), stats: await run(STATS_JOURNAL_FIELDS) };
+    });
+    if (result.missing) throw new Error(MISSING);
+    for (const [name, r] of Object.entries(result)) {
+      if (r.count === 0) throw new Error(`${name} 精簡讀取回傳 0 份月記`);
+      if (r.hasPhoto) throw new Error(`${name} 精簡讀取仍帶回薪資單欄位`);
+      if (r.badMonth) throw new Error(`${name} 有 ${r.badMonth} 份月記的 month 不是數字`);
+    }
+  });
+
+  await test('T-SEC-90 主頁與統計函式讀取的月記欄位，都在精簡欄位清單內', async () => {
+    const result = await page.evaluate(() => {
+      if (typeof DASHBOARD_JOURNAL_FIELDS === 'undefined' || typeof STATS_JOURNAL_FIELDS === 'undefined') return { missing: true };
+      const codeOnly = str => str.split('\n').filter(line => !line.trim().startsWith('//')).join('\n');
+      const computed = ['notSubmitted', 'hasSalaryPhoto', 'salaryPhotos', 'salaryPhoto']; // 程式算出來或刻意不抓
+      const lacking = (fns, fields) => [...new Set(fns.flatMap(fn =>
+        [...codeOnly(fn.toString()).matchAll(/\b(?:j|data|journal)\??\.([A-Za-z_]\w*)/g)].map(m => m[1])))]
+        .filter(f => !fields.includes(f) && !computed.includes(f));
+      return {
+        dash: lacking([loadTeacherDashboard], DASHBOARD_JOURNAL_FIELDS),
+        stats: lacking([loadSubmitStats, loadLocationStats, loadSalaryStats, loadWorkTypeStats, exportAllStatsExcel,
+          isJournalLate, statusSymbolForJournal, renderSalaryStatsFromCache, renderSalaryAlerts,
+          computeSalaryMissingGroups, renderWorkTypeStats, renderFilteredCity], STATS_JOURNAL_FIELDS),
+      };
+    });
+    if (result.missing) throw new Error(MISSING);
+    if (result.dash.length) throw new Error(`DASHBOARD_JOURNAL_FIELDS 缺少：${result.dash.join('、')}`);
+    if (result.stats.length) throw new Error(`STATS_JOURNAL_FIELDS 缺少：${result.stats.join('、')}`);
+  });
+
+  await test('T-SEC-91 薪資單名單改為按鈕檢查：未檢查時不列名單、複製不含薪資單；按下後只列沒附照片的學生', async () => {
+    const result = await page.evaluate(async () => {
+      if (typeof checkSalaryPhotos !== 'function') return { missing: true };
+      const names = ['renderSalaryFocus', 'renderSalaryLineChart', 'renderSalaryBarChart', 'switchSalaryDetailTab', 'getSelectedCompanies'];
+      const origFns = names.map(n => window[n]);
+      const orig = { collectionGroup: firebase_funcs.collectionGroup, getDocs: firebase_funcs.getDocs, cache: window.salary_stats_cache, writeText: navigator.clipboard.writeText };
+      const mk = (seatNo, studentName, salary) => ({ ownerUid: `u${seatNo}`, seatNo, semester: '109-1', month: 9, studentName, salary, company: 'A公司', entries: [] });
+      const journals = [mk('96', '有附單甲', 30000), mk('97', '沒附單乙', 31000), mk('98', '沒填薪丙', null)];
+      const toDoc = j => ({ ref: { path: `users/${j.ownerUid}/journals/${j.seatNo}-109-1-9` }, data: () => j });
+      let copied = '';
+      let reads = 0;
+      const pane = () => document.querySelector('#salary-alerts-container .salary-missing-pane.purple').textContent;
+      try {
+        names.forEach(n => { window[n] = n === 'getSelectedCompanies' ? () => null : () => {}; });
+        navigator.clipboard.writeText = text => { copied = text; return Promise.resolve(); };
+        window.salary_stats_cache = { allActiveJournals: journals, salaryJournals: journals.slice(0, 2), stuCompanyMap: {}, stuInfoMap: {}, notSubmittedJournals: [], photosUnknown: true };
+        renderSalaryStatsFromCache(window.salary_stats_cache);
+        const before = { button: !!document.getElementById('check-salary-photos-btn'), pane: pane() };
+        copySalaryMissingList();
+        const copiedBefore = copied;
+        firebase_funcs.collectionGroup = (d, n) => ({ __n: n });
+        firebase_funcs.getDocs = async () => {
+          reads++;
+          return { docs: [toDoc({ ...journals[0], salaryPhotos: ['data:x'] }), toDoc({ ...journals[1], salaryPhotos: [] }), toDoc(journals[2])] };
+        };
+        await Promise.all([checkSalaryPhotos(), checkSalaryPhotos()]); // 連點兩下只下載一次
+        const after = { button: !!document.getElementById('check-salary-photos-btn'), pane: pane() };
+        copySalaryMissingList();
+        return { reads, before, copiedBefore, after, copiedAfter: copied };
+      } finally {
+        names.forEach((n, i) => { window[n] = origFns[i]; });
+        firebase_funcs.collectionGroup = orig.collectionGroup;
+        firebase_funcs.getDocs = orig.getDocs;
+        window.salary_stats_cache = orig.cache;
+        navigator.clipboard.writeText = orig.writeText;
+      }
+    });
+    if (result.missing) throw new Error(MISSING);
+    const { before, after, copiedBefore, copiedAfter, reads } = result;
+    if (!before.button || !before.pane.includes('尚未檢查') || before.pane.includes('沒附單乙'))
+      throw new Error(`未檢查時應只顯示按鈕與「尚未檢查」，實際 ${JSON.stringify(before)}`);
+    if (!copiedBefore.includes('薪資缺漏提醒') || copiedBefore.includes('薪資單提醒'))
+      throw new Error(`未檢查時複製內容應只有薪資缺漏，實際：${copiedBefore}`);
+    if (reads !== 1) throw new Error(`連點兩下應只下載一次，實際 ${reads} 次`);
+    if (after.button || !after.pane.includes('沒附單乙') || after.pane.includes('有附單甲'))
+      throw new Error(`檢查後名單應只有沒附照片的學生，實際 ${JSON.stringify(after)}`);
+    const photoPart = copiedAfter.split('【薪資單提醒】')[1] || '';
+    if (!photoPart.includes('\n97') || photoPart.includes('\n96'))
+      throw new Error(`檢查後複製的薪資單名單應只有 97，實際：${copiedAfter}`);
+  });
+
+  await test('T-SEC-92 loadStatsJournals()：同時呼叫共用一次快速讀取；快速讀取失敗時退回一般讀取', async () => {
+    const result = await page.evaluate(async () => {
+      if (typeof loadStatsJournals !== 'function') return { missing: true };
+      if (_statsJournalsInflight) await _statsJournalsInflight.catch(() => {});
+      const orig = { rest: window.fetchJournalsViaRest, getDocs: firebase_funcs.getDocs };
+      let restCalls = 0;
+      try {
+        window.fetchJournalsViaRest = async () => { restCalls++; await new Promise(r => setTimeout(r, 50)); return { docs: [] }; };
+        const [a, b] = await Promise.all([loadStatsJournals(), loadStatsJournals()]);
+        window.fetchJournalsViaRest = async () => { throw new Error('模擬快速讀取失敗'); };
+        firebase_funcs.getDocs = async () => ({ docs: [], fromSdk: true });
+        const c = await loadStatsJournals();
+        return { restCalls, shared: a === b, lite: a.lite === true, fallbackFull: c.fromSdk === true && !c.lite };
+      } finally {
+        window.fetchJournalsViaRest = orig.rest;
+        firebase_funcs.getDocs = orig.getDocs;
+      }
+    });
+    if (result.missing) throw new Error(MISSING);
+    if (result.restCalls !== 1 || !result.shared || !result.lite || !result.fallbackFull)
+      throw new Error(`預期只讀一次、結果共用且標 lite、失敗時退回一般讀取，實際 ${JSON.stringify(result)}`);
+  });
+
+  await test('T-SEC-93 查詢後依讀取方式標記薪資單是否未檢查（精簡讀取＝未檢查，一般讀取＝已含薪資單）', async () => {
+    const result = await page.evaluate(async () => {
+      if (typeof loadStatsJournals !== 'function') return { missing: true };
+      const names = ['loadStatsJournals', 'getStatsDateRange', 'populateCompanyFilter', 'renderSalaryStatsFromCache'];
+      const origFns = names.map(n => window[n]);
+      const orig = { getDocs: firebase_funcs.getDocs, cache: window.salary_stats_cache };
+      try {
+        window.getStatsDateRange = () => ({ start: '', end: '' });
+        window.populateCompanyFilter = () => {};
+        window.renderSalaryStatsFromCache = () => {};
+        firebase_funcs.getDocs = async () => ({ docs: [] });
+        const seen = [];
+        for (const lite of [true, false]) {
+          window.loadStatsJournals = async () => ({ docs: [], lite });
+          window.salary_stats_cache = null;
+          await loadSalaryStats();
+          seen.push(window.salary_stats_cache?.photosUnknown);
+        }
+        return { seen };
+      } finally {
+        names.forEach((n, i) => { window[n] = origFns[i]; });
+        firebase_funcs.getDocs = orig.getDocs;
+        window.salary_stats_cache = orig.cache;
+      }
+    });
+    if (result.missing) throw new Error(MISSING);
+    if (result.seen[0] !== true || result.seen[1] !== false)
+      throw new Error(`photosUnknown 預期 [true,false]，實際 ${JSON.stringify(result.seen)}`);
   });
 
   return results;

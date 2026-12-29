@@ -2972,7 +2972,7 @@ function restFieldsToJs(fields) {
 }
 
 // 回傳形狀比照 SDK 的 snapshot（docs[].ref.path／docs[].data()），讓 userJournalData() 照常使用
-async function fetchDashboardJournalsViaRest(signal) {
+async function fetchJournalsViaRest(signal, fields = DASHBOARD_JOURNAL_FIELDS) {
   const { auth } = window._auth;
   const token = await auth.currentUser.getIdToken();
   const url = `https://firestore.googleapis.com/v1/projects/${auth.app.options.projectId}/databases/(default)/documents:runQuery`;
@@ -2982,7 +2982,7 @@ async function fetchDashboardJournalsViaRest(signal) {
     signal,
     body: JSON.stringify({ structuredQuery: {
       from: [{ collectionId: 'journals', allDescendants: true }],
-      select: { fields: DASHBOARD_JOURNAL_FIELDS.map(fieldPath => ({ fieldPath })) }
+      select: { fields: fields.map(fieldPath => ({ fieldPath })) }
     } })
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2990,7 +2990,8 @@ async function fetchDashboardJournalsViaRest(signal) {
   if (!Array.isArray(rows) || rows.some(r => r.error)) throw new Error('回傳格式異常');
   return { docs: rows.filter(r => r.document).map(r => {
     const data = restFieldsToJs(r.document.fields);
-    return { ref: { path: r.document.name.split('/documents/')[1] }, data: () => data };
+    const path = r.document.name.split('/documents/')[1];
+    return { id: path.split('/').pop(), ref: { path }, data: () => data };
   }) };
 }
 
@@ -2999,11 +3000,69 @@ async function loadDashboardJournals() {
   const { collectionGroup, getDocs } = firebase_funcs;
   const controller = new AbortController();
   try {
-    return await withTimeout(fetchDashboardJournalsViaRest(controller.signal), 15000, '快速讀取逾時');
+    return await withTimeout(fetchJournalsViaRest(controller.signal), 15000, '快速讀取逾時');
   } catch (e) {
     controller.abort();
     console.warn('主頁快速讀取失敗，改用一般讀取', e);
     return await withTimeout(getDocs(collectionGroup(db, 'journals')), 20000, '主頁資料載入逾時');
+  }
+}
+
+// 2026-12-29 新增：統計總覽用。月記的全部欄位，只差 salaryPhotos／salaryPhoto（照片本體）。
+// ⚠️ student.html 新增月記欄位、且統計或匯出要用到時，必須加進這份清單，否則讀到的是 undefined。
+const STATS_JOURNAL_FIELDS = [
+  'seatNo', 'studentId', 'studentName', 'company', 'city', 'semester', 'month', 'salary', 'mentor',
+  'reflection', 'entries', 'submittedAt', 'updatedAt', 'entriesCompleteAt', 'entriesFirstCompleteAt',
+  'entriesFirstCompleteAtCount', 'ownerUid', 'ownerEmail', 'storagePath', 'teacherComment',
+  'teacherReviewed', 'reviewedAt', 'teacherCommentUnread', 'teacherCommentUpdated',
+  'teacherCommentContentAt', 'journalSubmitNotifiedAt', 'studentReply', 'studentReplyUnread',
+  'studentReplyAt', 'studentReplyContentAt'
+];
+
+// 按「查詢」時四個統計分頁同時呼叫，共用同一個進行中的請求（完成即清除，不留快取）。
+// 回傳的 lite:true 代表沒有薪資單照片欄位；快速讀取失敗退回一般讀取時則沒有 lite。
+let _statsJournalsInflight = null;
+function loadStatsJournals() {
+  if (!_statsJournalsInflight) {
+    _statsJournalsInflight = (async () => {
+      const controller = new AbortController();
+      try {
+        const snap = await withTimeout(fetchJournalsViaRest(controller.signal, STATS_JOURNAL_FIELDS), 30000, '快速讀取逾時');
+        return { ...snap, lite: true };
+      } catch (e) {
+        controller.abort();
+        console.warn('統計快速讀取失敗，改用一般讀取', e);
+        const { collectionGroup, getDocs } = firebase_funcs;
+        return await getDocs(collectionGroup(db, 'journals'));
+      }
+    })().finally(() => { _statsJournalsInflight = null; });
+  }
+  return _statsJournalsInflight;
+}
+
+function salaryPhotoKey(j) {
+  return `${j.ownerUid}-${j.semester}-${j.seatNo}-${j.month}`;
+}
+
+// 「薪資單尚未上傳」名單需要知道每份月記有沒有附照片，按下按鈕才下載完整月記。
+// 不用全螢幕遮罩，等待期間老師仍可看其他內容。
+async function checkSalaryPhotos() {
+  const cache = window.salary_stats_cache;
+  if (!cache || !cache.photosUnknown || cache.photosLoading) return;
+  cache.photosLoading = true;
+  renderSalaryStatsFromCache(cache);
+  try {
+    const { collectionGroup, getDocs } = firebase_funcs;
+    const snap = await withTimeout(getDocs(collectionGroup(db, 'journals')), 120000, '薪資單讀取逾時');
+    if (window.salary_stats_cache !== cache) return; // 期間已重新查詢，這次結果作廢
+    const withPhoto = new Set(userJournalData(snap).filter(j => getJournalSalaryPhotos(j).length).map(salaryPhotoKey));
+    cache.allActiveJournals = cache.allActiveJournals.map(j => ({ ...j, hasSalaryPhoto: withPhoto.has(salaryPhotoKey(j)) }));
+    cache.photosUnknown = false;
+  } catch (e) {
+    toast('薪資單讀取失敗：' + (e.message || '請重試') + '，請確認網路後再按一次', 'error');
+  } finally {
+    cache.photosLoading = false;
+    if (window.salary_stats_cache === cache) renderSalaryStatsFromCache(cache);
   }
 }
 
@@ -3370,8 +3429,9 @@ function copyOverdueList() {
 function copySalaryMissingList() {
   const salaryGroups = window._salaryMissingGroups || [];
   const photoGroups = window._salaryMissingPhotoGroups || [];
+  const photosUnknown = !!window._salaryPhotosUnknown;
   if (salaryGroups.length === 0 && photoGroups.length === 0) {
-    toast('目前沒有薪資缺漏或薪資單未上傳的月記，無需提醒', 'info');
+    toast(photosUnknown ? '目前沒有薪資缺漏；薪資單尚未檢查，請先按「檢查薪資單」' : '目前沒有薪資缺漏或薪資單未上傳的月記，無需提醒', 'info');
     return;
   }
   const scopeSel = document.getElementById('salary-missing-copy-scope');
@@ -3379,7 +3439,7 @@ function copySalaryMissingList() {
   const filteredSalaryGroups = scope === 'all' ? salaryGroups : salaryGroups.filter(g => g.key === scope);
   const filteredPhotoGroups = scope === 'all' ? photoGroups : photoGroups.filter(g => g.key === scope);
   if (filteredSalaryGroups.length === 0 && filteredPhotoGroups.length === 0) {
-    toast('選擇的月份目前沒有薪資缺漏或薪資單未上傳名單', 'info');
+    toast(photosUnknown ? '選擇的月份沒有薪資缺漏；薪資單尚未檢查' : '選擇的月份目前沒有薪資缺漏或薪資單未上傳名單', 'info');
     return;
   }
   const blocks = [];
@@ -3401,7 +3461,7 @@ function copySalaryMissingList() {
   const btn = document.getElementById('copy-salary-missing-btn');
   navigator.clipboard.writeText(text).then(() => {
     if (btn) { btn.textContent = '✅ 已複製'; setTimeout(() => { btn.innerHTML = '📋 複製'; }, 2000); }
-    toast('已複製薪資提醒名單，可直接貼到 LINE 群組', 'success');
+    toast(photosUnknown ? '已複製薪資缺漏名單（薪資單尚未檢查，不包含在內）' : '已複製薪資提醒名單，可直接貼到 LINE 群組', photosUnknown ? 'info' : 'success');
   }).catch(() => {
     prompt('請手動複製以下內容：', text);
   });
@@ -4561,7 +4621,7 @@ async function loadSubmitStats() {
   showLoading();
   try {
   const [jSnap, deadlineSnap] = await Promise.all([
-    getDocs(collectionGroup(db, 'journals')),
+    loadStatsJournals(),
     getDocs(collection(db, 'deadlines'))
   ]);
   const allJournals = userJournalData(jSnap);
@@ -4759,9 +4819,8 @@ async function ensureStatsCompanyFilterReady() {
   if (!firebase_funcs || document.querySelectorAll('.company-cb').length || _statsCompanyLoading) return;
   _statsCompanyLoading = true;
   try {
-    const { collectionGroup } = firebase_funcs;
     // 從月記讀公司清單：刪了月記的學生公司就不會出現
-    const snap = await getDocsWithFallback(collectionGroup(db, 'journals'), '公司清單', 10000);
+    const snap = await loadStatsJournals();
     const companies = [...new Set(
       userJournalDocs(snap).map(d => d.data().company).filter(Boolean)
     )];
@@ -4846,7 +4905,7 @@ async function exportAllStatsExcel() {
   showLoading();
   try {
   const [jSnap, deadlineSnap] = await Promise.all([
-    getDocs(collectionGroup(db, 'journals')),
+    loadStatsJournals(),
     getDocs(collection(db, 'deadlines'))
   ]);
   const allJournals = userJournalData(jSnap);
@@ -5151,7 +5210,7 @@ async function loadLocationStats() {
   showLoading();
   try {
   const [snap, stuCompSnap] = await Promise.all([
-    getDocs(collectionGroup(db, 'journals')),
+    loadStatsJournals(),
     getDocs(collection(db, 'students'))
   ]);
   const studentMap = {};
@@ -5528,7 +5587,7 @@ function renderSalaryMissingPhotoGroupedHtml(groups) {
 //   造成殘留舊資料）——偏偏「全班都還沒填薪資／都沒繳」正是最需要複製提醒的情境。改成先
 //   算缺漏名單、永遠渲染缺漏箱，只有「低於平均／高於平均／公司落差」這三個真的需要平均值
 //   的箱子才在沒有平均值時改顯示空狀態說明。
-function renderSalaryAlerts({ studentList, companyList, allActiveJournals, notSubmittedJournals = [], classAvg, stuCompanyMap }) {
+function renderSalaryAlerts({ studentList, companyList, allActiveJournals, notSubmittedJournals = [], classAvg, stuCompanyMap, photosUnknown = false, photosLoading = false }) {
   const el = document.getElementById('salary-alerts-container');
   if (!el) return;
 
@@ -5546,9 +5605,11 @@ function renderSalaryAlerts({ studentList, companyList, allActiveJournals, notSu
   // 用的是 allActiveJournals（本來就只包含「這個月有交月記」的資料），所以天生就已經
   // 排除「這個月完全沒交月記」的學生，不需要另外judge——這一點是動手前跟老師確認過的
   // 範圍（完全沒交的人本來就會落在「本月未繳名單」，不重複提醒）。
-  const missingSalaryPhoto = allActiveJournals
+  // 2026-12-29：photosUnknown 代表這次查詢沒下載薪資單照片，名單要按「檢查薪資單」後才算得出來。
+  const missingSalaryPhoto = photosUnknown ? [] : allActiveJournals
     .filter(j => j.salary != null && j.salary !== '' && Number.isFinite(Number(j.salary)))
-    .filter(j => getJournalSalaryPhotos(j).length === 0);
+    .filter(j => !(j.hasSalaryPhoto ?? getJournalSalaryPhotos(j).length > 0));
+  window._salaryPhotosUnknown = photosUnknown;
   // 2026-08-11 新增：依西元年月分組，供畫面分組顯示與 copySalaryMissingList() 共用同一份
   // 資料（詳見 computeSalaryMissingGroups() 上方註解）。
   const missingSalaryGroups = computeSalaryMissingGroups(missingSalary, stuCompanyMap);
@@ -5623,8 +5684,11 @@ function renderSalaryAlerts({ studentList, companyList, allActiveJournals, notSu
       <div class="salary-alert-list">${renderSalaryMissingGroupedHtml(missingSalaryGroups)}</div>
     </div>
     <div class="salary-missing-pane purple">
-      <div class="salary-missing-pane-title"><span>薪資單尚未上傳</span><span class="salary-alert-count">${missingSalaryPhoto.length} 筆</span></div>
-      <div class="salary-alert-list">${renderSalaryMissingPhotoGroupedHtml(missingSalaryPhotoGroups)}</div>
+      <div class="salary-missing-pane-title"><span>薪資單尚未上傳</span><span class="salary-alert-count">${photosUnknown ? '尚未檢查' : `${missingSalaryPhoto.length} 筆`}</span></div>
+      <div class="salary-alert-list">${photosUnknown
+        ? `<div class="salary-alert-note" style="margin-bottom:8px">按下後才下載薪資單，網路慢時需要等一下</div>
+           <button class="btn btn-secondary btn-sm" id="check-salary-photos-btn" onclick="checkSalaryPhotos()"${photosLoading ? ' disabled' : ''}>${photosLoading ? '⏳ 薪資單載入中…' : '🔍 檢查薪資單'}</button>`
+        : renderSalaryMissingPhotoGroupedHtml(missingSalaryPhotoGroups)}</div>
     </div>
   </div>`;
 
@@ -5784,7 +5848,7 @@ function renderSalaryStatsFromCache(cache) {
   ).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--text2);padding:20px">尚無資料</td></tr>';
 
   renderSalaryFocus(studentList, companyList);
-  renderSalaryAlerts({ studentList, companyList, allActiveJournals: filteredActiveJournals, notSubmittedJournals: filteredNotSubmittedJournals, classAvg, stuCompanyMap });
+  renderSalaryAlerts({ studentList, companyList, allActiveJournals: filteredActiveJournals, notSubmittedJournals: filteredNotSubmittedJournals, classAvg, stuCompanyMap, photosUnknown: !!cache.photosUnknown, photosLoading: !!cache.photosLoading });
   renderSalaryLineChart(journals, stuCompanyMap);
   renderSalaryBarChart(journals, stuCompanyMap);
   switchSalaryDetailTab('student');
@@ -5797,7 +5861,7 @@ async function loadWorkTypeStats() {
   showLoading();
   try {
     const [snap, stuSnap] = await Promise.all([
-      getDocs(collectionGroup(db, 'journals')),
+      loadStatsJournals(),
       getDocs(collection(db, 'students'))
     ]);
     const studentMap = {};
@@ -5975,7 +6039,7 @@ async function loadSalaryStats() {
   // 2026-11-17 新增：一併讀取 /deadlines，用來判斷「哪些月份的截止日已過」，供下方合成
   // 「完全沒繳月記」的薪資缺漏項目使用（見 notSubmittedJournals）。
   const [snap, stuSnap, deadlineSnap] = await Promise.all([
-    getDocs(collectionGroup(db, 'journals')),
+    loadStatsJournals(),
     getDocs(collection(db, 'students')),
     getDocs(collection(db, 'deadlines'))
   ]);
@@ -6035,7 +6099,7 @@ async function loadSalaryStats() {
   // 裡沒有勾選項，這些學生會被公司篩選整筆濾掉、仍然複製不到。
   const companies = [...allActiveJournals, ...notSubmittedJournals].map(j => getJournalCompany(j, stuCompanyMap)).filter(Boolean);
   populateCompanyFilter(companies);
-  window.salary_stats_cache = { allActiveJournals, salaryJournals, stuCompanyMap, stuInfoMap, notSubmittedJournals };
+  window.salary_stats_cache = { allActiveJournals, salaryJournals, stuCompanyMap, stuInfoMap, notSubmittedJournals, photosUnknown: !!snap.lite };
   renderSalaryStatsFromCache(window.salary_stats_cache);
   } catch(e) { toast('薪資統計載入失敗：' + (e.message || '請重試') + '，請確認網路後重新整理', 'error'); } finally { hideLoading(); }
 }
