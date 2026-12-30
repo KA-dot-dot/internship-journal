@@ -2285,6 +2285,7 @@ async function deleteSelectedSemesterData() {
     }
     await Promise.all(deletes);
     localStorage.removeItem(JOURNAL_CACHE_KEY);
+    removeDeletedJournals(j => j.semester === semester);
     hideLoading();
     toast(`✅ 已刪除 ${semesterLabel(semester)}：月記 ${journalDocs.length} 筆、截止日 ${deadlineDocs.length} 筆`, 'success');
     await updateStudentTermStatus();
@@ -4058,6 +4059,7 @@ async function deleteStudent(seatNo, name) {
       ? userJournalDocs(journalSnap).filter(d => d.data().seatNo === seatNo && d.data().ownerEmail === targetEmail)
       : [];
     await Promise.all(allJournalDocs.map(d => deleteDoc(d.ref)));
+    if (targetEmail) removeDeletedJournals(j => j.seatNo === seatNo && j.ownerEmail === targetEmail);
     if (semester === active) {
       await syncActiveRootFromRoster(semester, next);
     } else {
@@ -6154,7 +6156,10 @@ function searchTeacherJournals() {
   _teacherSearchTimer = setTimeout(() => {
     if (!window._allTeacherJournals) return loadTeacherJournals();
     const val = id => (document.getElementById(id)?.value || '').replace(/-/g,'');
-    renderJournalListUI(filterAndSortJournals(window._allTeacherJournals, val('t-journals-date-start'), val('t-journals-date-end'), teacherSearchText()));
+    const list = filterAndSortJournals(window._allTeacherJournals, val('t-journals-date-start'), val('t-journals-date-end'), teacherSearchText());
+    renderJournalListUI(list);
+    const countEl = document.querySelector('#t-cache-indicator span');
+    if (countEl) countEl.textContent = `共 ${list.length} 份月記`;
   }, 250);
 }
 
@@ -6182,7 +6187,7 @@ async function loadTeacherJournals(forceRefresh) {
         setCacheIndicator('fresh', Date.now(), freshFiltered.length);
       }).catch(e => {
         console.warn('背景更新失敗：', e.message);
-        setCacheIndicator('fresh', cached.ts, cachedFiltered.length); // 顯示舊快取時間
+        setCacheIndicator('fresh', cached.ts, window._teacherJournalsCache.length); // 顯示舊快取時間；份數取目前畫面上的清單
       });
       return;
     }
@@ -6320,6 +6325,7 @@ async function executeTeacherBatchDelete(journals) {
     window._teacherJournalsCache = window._teacherJournalsCache.filter(
       j => !deletedKeys.has(teacherJournalKey(j.seatNo, j.semester, j.month))
     );
+    removeDeletedJournals(j => deletedKeys.has(teacherJournalKey(j.seatNo, j.semester, j.month)));
   }
   loadTeacherJournals();
   } catch(e) { toast('批次刪除失敗：' + (e.message || '請重試'), 'error'); } finally { hideLoading(); }
@@ -6644,6 +6650,22 @@ function loadJournalsFromCache() {
   } catch(e) { return null; }
 }
 
+// 刪除成功後，把已刪月記從搜尋資料、localStorage 快取與畫面移除（不重新讀取資料庫）
+function removeDeletedJournals(isDeleted) {
+  const keep = j => !isDeleted(j);
+  if (window._allTeacherJournals) window._allTeacherJournals = window._allTeacherJournals.filter(keep);
+  const cached = loadJournalsFromCache();
+  if (cached) {
+    try { localStorage.setItem(JOURNAL_CACHE_KEY, JSON.stringify({ ts: cached.ts, data: cached.data.filter(keep) })); }
+    catch(e) { localStorage.removeItem(JOURNAL_CACHE_KEY); }
+  }
+  if (window._teacherJournalsCache) {
+    renderJournalListUI(window._teacherJournalsCache.filter(keep));
+    const countEl = document.querySelector('#t-cache-indicator span');
+    if (countEl) countEl.textContent = `共 ${window._teacherJournalsCache.length} 份月記`;
+  }
+}
+
 function setCacheIndicator(state, ts, count) {
   const el = document.getElementById('t-cache-indicator');
   if (!el) return;
@@ -6860,6 +6882,8 @@ async function executeDeleteJournal(seatNo, semester, month, isTeacher) {
         j => teacherJournalKey(j.seatNo, j.semester, j.month) !== key
       );
     }
+    const deletedKey = teacherJournalKey(seatNo, semester, month);
+    removeDeletedJournals(j => teacherJournalKey(j.seatNo, j.semester, j.month) === deletedKey);
     closeModal('delete-journal-modal');
     toast('✅ 月記已刪除', 'success');
     if (isTeacher) loadTeacherJournals();

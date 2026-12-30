@@ -1,7 +1,13 @@
 /**
  * tests/teacher.test.js
- * 老師端自動化測試 v50
+ * 老師端自動化測試 v52
  * 對應 AI_CONTEXT.md 安全性清單（截至 2026-07-02，本次測試補強對應 2026-07-06 推播子系統）
+ *
+ * v52（2026-12-30）：新增 T-SEC-94（單筆／批次／整學期／刪除學生後清掉舊資料）；teacher.html 同步補上
+ * deleteStudent() 的 removeDeletedJournals()。具名呼叫點 109→110；執行時項數 116→117。
+ *
+ * v51（2026-12-30）：T-SEC-90 的統計函式清單加入 salaryPhotoKey（原本漏掉 ownerUid 不會被抓到）。
+ * 項數不變。
  *
  * v50（2026-12-30）：新增 T-SEC-93，確認薪資統計查詢後正確標記「薪資單未檢查」。
  *
@@ -5615,7 +5621,7 @@ async function runTeacherTests(page, log) {
         dash: lacking([loadTeacherDashboard], DASHBOARD_JOURNAL_FIELDS),
         stats: lacking([loadSubmitStats, loadLocationStats, loadSalaryStats, loadWorkTypeStats, exportAllStatsExcel,
           isJournalLate, statusSymbolForJournal, renderSalaryStatsFromCache, renderSalaryAlerts,
-          computeSalaryMissingGroups, renderWorkTypeStats, renderFilteredCity], STATS_JOURNAL_FIELDS),
+          computeSalaryMissingGroups, renderWorkTypeStats, renderFilteredCity, salaryPhotoKey], STATS_JOURNAL_FIELDS),
       };
     });
     if (result.missing) throw new Error(MISSING);
@@ -5725,6 +5731,78 @@ async function runTeacherTests(page, log) {
     if (result.missing) throw new Error(MISSING);
     if (result.seen[0] !== true || result.seen[1] !== false)
       throw new Error(`photosUnknown 預期 [true,false]，實際 ${JSON.stringify(result.seen)}`);
+  });
+
+  await test('T-SEC-94 刪除月記後即使重新讀取失敗，畫面、搜尋資料與快取都不再出現已刪月記', async () => {
+    // 會呼叫真正的刪除函式：寫入一律換成假函式，資料只用不存在的學期 999-1／998-1
+    const result = await page.evaluate(async () => {
+      if (typeof removeDeletedJournals !== 'function') return { missing: true };
+      const mk = (id, semester) => ({ seatNo: `__t94${id}__`, semester, month: 9, ownerUid: `__t94uid${id}__`,
+        ownerEmail: `t94${id}@example.invalid`, studentName: `測試${id}` });
+      const a = mk('a', '999-1'), b = mk('b', '999-1'), c = mk('c', '998-1');
+      const fnNames = ['fetchJournalsFromServer', 'toast', 'prompt', 'getSelectedStudentSemester', 'getActiveRosterSemester',
+        'getRosterForSelectedTerm', 'updateSelectedTermSnapshot', 'syncActiveRootFromRoster', 'updateStudentTermStatus',
+        'loadStudentsTable', 'loadDeadlinesTable', 'loadExportStudents'];
+      const ioNames = ['getDocs', 'setDoc', 'updateDoc', 'deleteDoc'];
+      const htmlIds = ['t-journals-list', 't-cache-indicator', 'company-checkbox-list'];
+      const inputIds = ['t-journals-search', 't-journals-date-start', 't-journals-date-end'];
+      const el = id => document.getElementById(id);
+      const origFns = fnNames.map(n => window[n]);
+      const origIo = ioNames.map(n => firebase_funcs[n]);
+      const origData = [window._allTeacherJournals, window._teacherJournalsCache];
+      const origStore = localStorage.getItem(JOURNAL_CACHE_KEY);
+      const origHtml = htmlIds.map(id => el(id)?.innerHTML);
+      const origValues = inputIds.map(id => el(id).value);
+      const ids = list => list.map(j => j.seatNo).sort().join(',');
+      const bad = [];
+      let answer = '';
+      try {
+        const noop = async () => {};
+        fnNames.forEach(n => { window[n] = noop; });
+        window.fetchJournalsFromServer = async () => { throw new Error('模擬重新讀取失敗'); };
+        window.prompt = () => answer;
+        window.getSelectedStudentSemester = () => '999-1';
+        window.getActiveRosterSemester = async () => null;
+        window.getRosterForSelectedTerm = async () => [{ seatNo: a.seatNo, email: a.ownerEmail }];
+        window.updateSelectedTermSnapshot = async () => [];
+        const fakeWrite = async () => {};
+        Object.assign(firebase_funcs, { getDocs: async () => ({ docs: [] }), setDoc: fakeWrite, updateDoc: fakeWrite, deleteDoc: fakeWrite });
+        // 假函式沒有生效就不可往下呼叫刪除
+        if (getSelectedStudentSemester() !== '999-1' || firebase_funcs.deleteDoc !== fakeWrite) return { unsafe: true };
+        inputIds.forEach(id => { el(id).value = ''; });
+        const cases = [
+          ['單筆', [b, c], () => executeDeleteJournal(a.seatNo, a.semester, a.month, true)],
+          ['批次', [c], () => executeTeacherBatchDelete([a, b])],
+          ['整學期', [c], () => { answer = 'DELETE 999-1'; return deleteSelectedSemesterData(); }],
+          ['刪除學生', [b, c], () => { answer = a.studentName; return deleteStudent(a.seatNo, a.studentName); }],
+        ];
+        for (const [label, survivors, run] of cases) {
+          localStorage.setItem(JOURNAL_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: [a, b, c] }));
+          window._allTeacherJournals = [a, b, c];
+          renderJournalListUI([a, b, c]);
+          await run();
+          await new Promise(r => setTimeout(r, 50));
+          const want = ids(survivors);
+          const screen = ids([...document.querySelectorAll('#t-journals-list .t-journal-select-cb')].map(cb => ({ seatNo: cb.dataset.seat })));
+          const search = ids(window._allTeacherJournals || []);
+          const raw = localStorage.getItem(JOURNAL_CACHE_KEY);
+          const cache = raw ? ids(JSON.parse(raw).data) : null;
+          if (screen !== want || search !== want || (cache !== null && cache !== want)) bad.push(label);
+        }
+        return { bad };
+      } finally {
+        fnNames.forEach((n, i) => { window[n] = origFns[i]; });
+        ioNames.forEach((n, i) => { firebase_funcs[n] = origIo[i]; });
+        [window._allTeacherJournals, window._teacherJournalsCache] = origData;
+        if (origStore === null) localStorage.removeItem(JOURNAL_CACHE_KEY);
+        else localStorage.setItem(JOURNAL_CACHE_KEY, origStore);
+        htmlIds.forEach((id, i) => { if (el(id)) el(id).innerHTML = origHtml[i]; });
+        inputIds.forEach((id, i) => { el(id).value = origValues[i]; });
+      }
+    });
+    if (result.missing) throw new Error(MISSING);
+    if (result.unsafe) throw new Error('假函式未生效，測試中止（沒有呼叫任何刪除函式）');
+    if (result.bad.length) throw new Error(`刪除後仍有舊資料或誤刪：${result.bad.join('、')}`);
   });
 
   return results;
